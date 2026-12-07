@@ -21,7 +21,8 @@
 # Procedimentos: read_int, show_menu, handle_choice, deliver
 # =============================================================================
 
-.eqv NUM_PRODUTOS 5
+# MAX_PRODUTOS = capacidade dos vetores (5 fixos + 5 livres para itens novos)
+.eqv MAX_PRODUTOS 10
 
 .data
     # ---------------- Mensagens fixas ----------------
@@ -64,14 +65,17 @@
     buffer: .space 16
 
     # ---------------- Vetores do catalogo ----------------
-    # Todos os vetores tem 5 posicoes e usam o mesmo indice:
-    #   indice 0 = produto 1, indice 1 = produto 2, ... indice 4 = produto 5
+    # Todos os vetores tem MAX_PRODUTOS posicoes e usam o mesmo indice:
+    #   indice 0 = produto 1, indice 1 = produto 2, ...
     # Cada .word ocupa 4 bytes, entao o elemento i fica em: base + i * 4
+    # As posicoes 5 a 9 comecam vazias (reservadas para itens novos).
     .align 2
-    nomes:    .word nome1, nome2, nome3, nome4, nome5            # enderecos dos nomes
-    entregas: .word entrega1, entrega2, entrega3, entrega4, entrega5  # enderecos das mensagens
-    preco:    .word 1, 3, 5, 2, 10     # preco de cada item, em tickets
-    estoque:  .word 5, 3, 2, 4, 1      # unidades disponiveis (Frango: so 1!)
+    num_produtos: .word 5      # quantos itens o cardapio tem agora
+
+    nomes:    .word nome1, nome2, nome3, nome4, nome5, 0, 0, 0, 0, 0
+    entregas: .word entrega1, entrega2, entrega3, entrega4, entrega5, 0, 0, 0, 0, 0
+    preco:    .word 1, 3, 5, 2, 10, 0, 0, 0, 0, 0     # preco de cada item, em tickets
+    estoque:  .word 5, 3, 2, 4, 1, 0, 0, 0, 0, 0      # unidades disponiveis (Frango: so 1!)
 
 .text
 .globl main
@@ -190,6 +194,7 @@ ri_invalid:
 # show_menu - imprime o cardapio percorrendo os vetores nomes, preco e estoque.
 #   Como o menu le os vetores toda vez, preco e estoque aparecem sempre
 #   atualizados (e "ESGOTADO" surge sozinho quando o estoque chega a 0).
+#   O total de itens vem de num_produtos (comeca com os 5 fixos).
 # Argumentos: nenhum
 # Retorno:    nenhum
 # Pilha:      nao usa (procedimento folha: so faz syscalls)
@@ -200,9 +205,10 @@ show_menu:
     syscall
 
     li   $t0, 0                 # t0 = i (indice do produto), comeca em 0
+    lw   $t4, num_produtos      # t4 = quantos itens existem no cardapio
 
 sm_loop:
-    bge  $t0, NUM_PRODUTOS, sm_end   # percorreu os 5 produtos -> sai do laco
+    bge  $t0, $t4, sm_end       # percorreu todos os produtos -> sai do laco
     sll  $t1, $t0, 2            # t1 = i * 4 (deslocamento em bytes)
 
     # "N - "  (numero da opcao = i + 1)
@@ -283,8 +289,9 @@ handle_choice:
 
     beq  $a0, $zero, hc_exit    # 0 -> sair
 
-    blt  $a0, 1, hc_invalid     # fora de 1..5 (ou -1 de read_int) -> invalido
-    bgt  $a0, NUM_PRODUTOS, hc_invalid
+    lw   $t4, num_produtos      # t4 = quantos itens existem no cardapio
+    blt  $a0, 1, hc_invalid     # fora de 1..num_produtos (ou -1) -> invalido
+    bgt  $a0, $t4, hc_invalid
 
     # Calcula a posicao do produto nos vetores
     addi $t0, $a0, -1           # t0 = indice = opcao - 1
@@ -342,9 +349,9 @@ hc_return:
 
 # =============================================================================
 # deliver - imprime a mensagem de entrega do produto.
-#   Em vez de 5 blocos repetidos, busca o endereco da mensagem no vetor
+#   Em vez de varios blocos repetidos, busca o endereco da mensagem no vetor
 #   entregas (mesma ideia do vetor nomes).
-# Argumentos: $a0 = indice do produto (0 a 4)
+# Argumentos: $a0 = indice do produto
 # Retorno:    nenhum
 # Pilha:      nao usa (procedimento folha)
 # =============================================================================

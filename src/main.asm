@@ -52,7 +52,8 @@
     # ---------------- Mensagens do arquivo de estoque ----------------
     arquivo_estoque: .asciiz "estoque.txt"
     msg_arq_falta:   .asciiz "\n[Fornecedor] estoque.txt nao encontrado. Usando o estoque padrao.\n"
-    msg_arq_lido:    .asciiz "\n[Fornecedor] estoque.txt encontrado! Bytes lidos: "
+    msg_arq_ok:      .asciiz "\n[Fornecedor] Linhas validas no estoque.txt: "
+    msg_arq_ign:     .asciiz "\n[Fornecedor] Linhas ignoradas (formato invalido): "
     msg_nova_linha:  .asciiz "\n"
 
     entrega_ini:     .asciiz "\nEntregue: "
@@ -78,6 +79,9 @@
     # Conteudo bruto do estoque.txt (+1 byte para o '\0' final)
     buf_arquivo: .space 1025
 
+    # Nome lido da linha atual do arquivo (parse_line preenche)
+    linha_nome:  .space 40
+
     # ---------------- Vetores do catalogo ----------------
     # Todos os vetores tem MAX_PRODUTOS posicoes e usam o mesmo indice:
     #   indice 0 = produto 1, indice 1 = produto 2, ...
@@ -85,6 +89,9 @@
     # As posicoes 5 a 9 comecam vazias e sao preenchidas pelo estoque.txt.
     .align 2
     num_produtos: .word 5      # quantos itens o cardapio tem agora
+
+    linha_preco:  .word 0      # preco lido da linha atual do arquivo
+    linha_qtd:    .word 0      # quantidade lida da linha atual do arquivo
 
     nomes:    .word nome1, nome2, nome3, nome4, nome5, 0, 0, 0, 0, 0
     entregas: .word entrega1, entrega2, entrega3, entrega4, entrega5, 0, 0, 0, 0, 0
@@ -399,10 +406,13 @@ dl_generica:
 #   1. syscall 13 abre o arquivo (se falhar, avisa e mantem o estoque padrao)
 #   2. syscall 14 le ate TAM_ARQUIVO bytes para buf_arquivo
 #   3. syscall 16 fecha o arquivo
+#   4. percorre o texto linha por linha (parse_line)
 # Argumentos: nenhum
-# Retorno:    nenhum
-# Pilha:      salva $ra e $s0-$s3 (o laco das linhas, no proximo passo, usa todos)
-#   $s1 = bytes lidos
+# Retorno:    nenhum (altera os vetores e num_produtos)
+# Pilha:      salva $ra (chama outros procedimentos) e $s0-$s3
+#   $s0 = ponteiro para o inicio da linha atual
+#   $s1 = linhas aplicadas
+#   $s2 = linhas ignoradas
 #   $s3 = descritor do arquivo
 # =============================================================================
 load_stock:
@@ -428,12 +438,12 @@ load_stock:
     la   $a1, buf_arquivo
     li   $a2, TAM_ARQUIVO
     syscall
-    move $s1, $v0               # s1 = bytes lidos (negativo = erro)
-    bgez $s1, ls_lido
-    li   $s1, 0                 # erro na leitura -> trata como arquivo vazio
+    move $t0, $v0               # t0 = bytes lidos (negativo = erro)
+    bgez $t0, ls_lido
+    li   $t0, 0                 # erro na leitura -> trata como arquivo vazio
 ls_lido:
     la   $t1, buf_arquivo
-    add  $t1, $t1, $s1
+    add  $t1, $t1, $t0
     sb   $zero, 0($t1)          # coloca '\0' depois do ultimo byte lido
 
     # --- fecha o arquivo ---
@@ -441,13 +451,44 @@ ls_lido:
     move $a0, $s3
     syscall
 
-    # (proximo passo: interpretar as linhas do texto)
-    li   $v0, 4                 # "estoque.txt encontrado! Bytes lidos: N"
-    la   $a0, msg_arq_lido
+    # --- percorre as linhas ---
+    la   $s0, buf_arquivo       # s0 = inicio da primeira linha
+    li   $s1, 0                 # aplicadas = 0
+    li   $s2, 0                 # ignoradas = 0
+
+ls_loop:
+    lb   $t0, 0($s0)
+    beq  $t0, $zero, ls_fim     # chegou ao '\0' -> acabou o arquivo
+
+    move $a0, $s0
+    jal  parse_line             # v0 = proxima linha, v1 = 1 ok / 0 ruim / 2 pular
+    move $s0, $v0
+
+    beq  $v1, 2, ls_loop        # linha vazia ou comentario
+    beq  $v1, $zero, ls_ignora  # formato invalido
+
+    addi $s1, $s1, 1            # aplicadas++ (por enquanto so conta)
+    j    ls_loop
+
+ls_ignora:
+    addi $s2, $s2, 1            # ignoradas++
+    j    ls_loop
+
+ls_fim:
+    li   $v0, 4                 # "Linhas aplicadas: N"
+    la   $a0, msg_arq_ok
     syscall
     li   $v0, 1
     move $a0, $s1
     syscall
+    beq  $s2, $zero, ls_fim_nl  # nenhuma linha ruim -> nao mostra o aviso
+    li   $v0, 4                 # "Linhas ignoradas: N"
+    la   $a0, msg_arq_ign
+    syscall
+    li   $v0, 1
+    move $a0, $s2
+    syscall
+ls_fim_nl:
     li   $v0, 4
     la   $a0, msg_nova_linha
     syscall
@@ -465,6 +506,79 @@ ls_return:
     lw   $s0, 12($sp)
     lw   $ra, 16($sp)
     addi $sp, $sp, 20
+    jr   $ra
+
+# =============================================================================
+# parse_line - interpreta uma linha "nome;preco;quantidade".
+#   Copia o nome para linha_nome e guarda preco e quantidade em
+#   linha_preco e linha_qtd.
+# Argumentos: $a0 = ponteiro para o inicio da linha
+# Retorno:    $v0 = ponteiro para o inicio da proxima linha
+#             $v1 = 1 linha valida, 0 linha invalida, 2 linha vazia/comentario
+# Pilha:      salva $ra (chama read_num e skip_line) e $s0 (status da linha)
+# =============================================================================
+parse_line:
+    addi $sp, $sp, -8
+    sw   $ra, 4($sp)
+    sw   $s0, 0($sp)
+
+    li   $s0, 2                 # status padrao: pular
+    lb   $t0, 0($a0)
+    beq  $t0, 10, pl_pular      # '\n'  -> linha vazia
+    beq  $t0, 13, pl_pular      # '\r'  -> linha vazia (arquivo do Windows)
+    beq  $t0, '#', pl_pular     # '#'   -> comentario
+
+    li   $s0, 0                 # a partir daqui, so vira 1 se tudo der certo
+
+    # --- copia o nome ate o ';' ---
+    la   $t1, linha_nome        # t1 = destino
+    li   $t2, 0                 # t2 = tamanho do nome
+pl_nome:
+    lb   $t0, 0($a0)
+    beq  $t0, ';', pl_nome_fim
+    beq  $t0, 10, pl_pular      # acabou a linha sem ';' -> invalida
+    beq  $t0, 13, pl_pular
+    beq  $t0, $zero, pl_pular
+    bge  $t2, 39, pl_pular      # nome grande demais (39 + '\0' = 40 bytes)
+    sb   $t0, 0($t1)
+    addi $t1, $t1, 1
+    addi $t2, $t2, 1
+    addi $a0, $a0, 1
+    j    pl_nome
+pl_nome_fim:
+    beq  $t2, $zero, pl_pular   # nome vazio -> invalida
+    sb   $zero, 0($t1)          # termina o nome com '\0'
+    addi $a0, $a0, 1            # pula o ';'
+
+    # --- preco (precisa ser >= 1 e seguido de ';') ---
+    jal  read_num               # v0 = numero (-1 se nao tem digito), v1 = ponteiro
+    move $a0, $v1
+    blez $v0, pl_pular          # preco 0 ou ausente -> invalida
+    sw   $v0, linha_preco
+    lb   $t0, 0($a0)
+    bne  $t0, ';', pl_pular
+    addi $a0, $a0, 1            # pula o ';'
+
+    # --- quantidade (>= 0, seguida de fim de linha) ---
+    jal  read_num
+    move $a0, $v1
+    bltz $v0, pl_pular          # sem digitos -> invalida
+    sw   $v0, linha_qtd
+    lb   $t0, 0($a0)
+    beq  $t0, 10, pl_ok
+    beq  $t0, 13, pl_ok
+    beq  $t0, $zero, pl_ok
+    j    pl_pular               # sobrou lixo depois da quantidade
+
+pl_ok:
+    li   $s0, 1                 # linha valida
+
+pl_pular:
+    jal  skip_line              # v0 = inicio da proxima linha (a0 = onde parou)
+    move $v1, $s0
+    lw   $s0, 0($sp)
+    lw   $ra, 4($sp)
+    addi $sp, $sp, 8
     jr   $ra
 
 # =============================================================================

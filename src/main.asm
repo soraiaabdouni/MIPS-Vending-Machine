@@ -1,4 +1,4 @@
-    # =============================================================================
+# =============================================================================
 # Bandejao Express - Maquina de vendas em Assembly MIPS (MARS)
 # Arquivo principal: src/main.asm
 #
@@ -21,8 +21,10 @@
 # Procedimentos: read_int, show_menu, handle_choice, deliver
 # =============================================================================
 
-# MAX_PRODUTOS = capacidade dos vetores (5 fixos + 5 livres para itens novos)
+# MAX_PRODUTOS = capacidade dos vetores (5 fixos + 5 vindos do arquivo)
+# TAM_ARQUIVO  = maximo de bytes lidos do estoque.txt
 .eqv MAX_PRODUTOS 10
+.eqv TAM_ARQUIVO  1024
 
 .data
     # ---------------- Mensagens fixas ----------------
@@ -47,7 +49,12 @@
     saldo_atual:     .asciiz "Tickets restantes: "
     obrigado:        .asciiz "\nObrigado por comer no Bandejao Express!\n"
 
-    # ---------------- Entrega de itens sem frase propria ----------------
+    # ---------------- Mensagens do arquivo de estoque ----------------
+    arquivo_estoque: .asciiz "estoque.txt"
+    msg_arq_falta:   .asciiz "\n[Fornecedor] estoque.txt nao encontrado. Usando o estoque padrao.\n"
+    msg_arq_lido:    .asciiz "\n[Fornecedor] estoque.txt encontrado! Bytes lidos: "
+    msg_nova_linha:  .asciiz "\n"
+
     entrega_ini:     .asciiz "\nEntregue: "
     entrega_fim:     .asciiz ". Chegou hoje do fornecedor!\n"
 
@@ -68,11 +75,14 @@
     # Espaco para guardar o texto digitado pelo usuario (read_int)
     buffer: .space 16
 
+    # Conteudo bruto do estoque.txt (+1 byte para o '\0' final)
+    buf_arquivo: .space 1025
+
     # ---------------- Vetores do catalogo ----------------
     # Todos os vetores tem MAX_PRODUTOS posicoes e usam o mesmo indice:
     #   indice 0 = produto 1, indice 1 = produto 2, ...
     # Cada .word ocupa 4 bytes, entao o elemento i fica em: base + i * 4
-    # As posicoes 5 a 9 comecam vazias (reservadas para itens novos).
+    # As posicoes 5 a 9 comecam vazias e sao preenchidas pelo estoque.txt.
     .align 2
     num_produtos: .word 5      # quantos itens o cardapio tem agora
 
@@ -86,13 +96,16 @@
 
 # =============================================================================
 # main - ponto de partida do programa.
-#   Le o saldo inicial, depois repete: mostra menu -> le opcao -> processa.
+#   Carrega o estoque.txt, le o saldo inicial, depois repete:
+#   mostra menu -> le opcao -> processa.
 #   O saldo fica em $s0 durante todo o programa.
 # =============================================================================
 main:
     li   $v0, 4
     la   $a0, titulo
     syscall
+
+    jal  load_stock             # tenta abastecer a maquina pelo estoque.txt
 
 # Pede o saldo ate o usuario digitar um numero valido (0 ou maior)
 ask_tickets:
@@ -198,7 +211,7 @@ ri_invalid:
 # show_menu - imprime o cardapio percorrendo os vetores nomes, preco e estoque.
 #   Como o menu le os vetores toda vez, preco e estoque aparecem sempre
 #   atualizados (e "ESGOTADO" surge sozinho quando o estoque chega a 0).
-#   O total de itens vem de num_produtos (comeca com os 5 fixos).
+#   O total de itens vem de num_produtos (5 fixos + os do estoque.txt).
 # Argumentos: nenhum
 # Retorno:    nenhum
 # Pilha:      nao usa (procedimento folha: so faz syscalls)
@@ -354,7 +367,7 @@ hc_return:
 # =============================================================================
 # deliver - imprime a mensagem de entrega do produto.
 #   Em vez de varios blocos repetidos, busca o endereco da mensagem no vetor
-#   entregas (mesma ideia do vetor nomes). Itens novos nao
+#   entregas (mesma ideia do vetor nomes). Itens vindos do estoque.txt nao
 #   tem frase propria (entregas[i] = 0): para eles a mensagem e montada
 #   com o nome do item.
 # Argumentos: $a0 = indice do produto
@@ -379,4 +392,77 @@ dl_generica:
     li   $v0, 4                 # ". Chegou hoje do fornecedor!"
     la   $a0, entrega_fim
     syscall
+    jr   $ra
+
+# =============================================================================
+# load_stock - abastece a maquina com o conteudo do estoque.txt.
+#   1. syscall 13 abre o arquivo (se falhar, avisa e mantem o estoque padrao)
+#   2. syscall 14 le ate TAM_ARQUIVO bytes para buf_arquivo
+#   3. syscall 16 fecha o arquivo
+# Argumentos: nenhum
+# Retorno:    nenhum
+# Pilha:      salva $ra e $s0-$s3 (o laco das linhas, no proximo passo, usa todos)
+#   $s1 = bytes lidos
+#   $s3 = descritor do arquivo
+# =============================================================================
+load_stock:
+    addi $sp, $sp, -20
+    sw   $ra, 16($sp)
+    sw   $s0, 12($sp)
+    sw   $s1, 8($sp)
+    sw   $s2, 4($sp)
+    sw   $s3, 0($sp)
+
+    # --- abre o arquivo: a0 = nome, a1 = 0 (somente leitura), a2 = modo ---
+    li   $v0, 13
+    la   $a0, arquivo_estoque
+    li   $a1, 0
+    li   $a2, 0
+    syscall
+    bltz $v0, ls_sem_arquivo    # descritor negativo -> arquivo nao existe
+    move $s3, $v0               # s3 = descritor
+
+    # --- le o conteudo: a0 = descritor, a1 = buffer, a2 = maximo ---
+    li   $v0, 14
+    move $a0, $s3
+    la   $a1, buf_arquivo
+    li   $a2, TAM_ARQUIVO
+    syscall
+    move $s1, $v0               # s1 = bytes lidos (negativo = erro)
+    bgez $s1, ls_lido
+    li   $s1, 0                 # erro na leitura -> trata como arquivo vazio
+ls_lido:
+    la   $t1, buf_arquivo
+    add  $t1, $t1, $s1
+    sb   $zero, 0($t1)          # coloca '\0' depois do ultimo byte lido
+
+    # --- fecha o arquivo ---
+    li   $v0, 16
+    move $a0, $s3
+    syscall
+
+    # (proximo passo: interpretar as linhas do texto)
+    li   $v0, 4                 # "estoque.txt encontrado! Bytes lidos: N"
+    la   $a0, msg_arq_lido
+    syscall
+    li   $v0, 1
+    move $a0, $s1
+    syscall
+    li   $v0, 4
+    la   $a0, msg_nova_linha
+    syscall
+    j    ls_return
+
+ls_sem_arquivo:
+    li   $v0, 4
+    la   $a0, msg_arq_falta
+    syscall
+
+ls_return:
+    lw   $s3, 0($sp)
+    lw   $s2, 4($sp)
+    lw   $s1, 8($sp)
+    lw   $s0, 12($sp)
+    lw   $ra, 16($sp)
+    addi $sp, $sp, 20
     jr   $ra

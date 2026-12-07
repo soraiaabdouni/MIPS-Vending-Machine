@@ -1,4 +1,4 @@
-# =============================================================================
+    # =============================================================================
 # Bandejao Express - Maquina de vendas em Assembly MIPS (MARS)
 # Arquivo principal: src/main.asm
 #
@@ -46,6 +46,10 @@
     unidade_troco:   .asciiz " balas de canela\n"
     saldo_atual:     .asciiz "Tickets restantes: "
     obrigado:        .asciiz "\nObrigado por comer no Bandejao Express!\n"
+
+    # ---------------- Entrega de itens sem frase propria ----------------
+    entrega_ini:     .asciiz "\nEntregue: "
+    entrega_fim:     .asciiz ". Chegou hoje do fornecedor!\n"
 
     # ---------------- Nomes dos produtos ----------------
     nome1: .asciiz "Suco Sabor 'Cor'"
@@ -350,7 +354,9 @@ hc_return:
 # =============================================================================
 # deliver - imprime a mensagem de entrega do produto.
 #   Em vez de varios blocos repetidos, busca o endereco da mensagem no vetor
-#   entregas (mesma ideia do vetor nomes).
+#   entregas (mesma ideia do vetor nomes). Itens novos nao
+#   tem frase propria (entregas[i] = 0): para eles a mensagem e montada
+#   com o nome do item.
 # Argumentos: $a0 = indice do produto
 # Retorno:    nenhum
 # Pilha:      nao usa (procedimento folha)
@@ -358,6 +364,19 @@ hc_return:
 deliver:
     sll  $t0, $a0, 2            # t0 = indice * 4
     lw   $a0, entregas($t0)     # a0 = endereco da mensagem
+    beq  $a0, $zero, dl_generica    # 0 -> item sem frase propria
     li   $v0, 4
+    syscall
+    jr   $ra
+
+dl_generica:
+    li   $v0, 4                 # "Entregue: "
+    la   $a0, entrega_ini
+    syscall
+    lw   $a0, nomes($t0)        # nome do item
+    li   $v0, 4
+    syscall
+    li   $v0, 4                 # ". Chegou hoje do fornecedor!"
+    la   $a0, entrega_fim
     syscall
     jr   $ra

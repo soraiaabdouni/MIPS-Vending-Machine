@@ -466,3 +466,70 @@ ls_return:
     lw   $ra, 16($sp)
     addi $sp, $sp, 20
     jr   $ra
+
+# =============================================================================
+# read_num - converte os digitos a partir de um ponteiro em numero.
+#   Mesma ideia do read_int, mas lendo do texto do arquivo.
+# Argumentos: $a0 = ponteiro para o primeiro caractere
+# Retorno:    $v0 = numero lido, ou -1 se nao havia digito (ou > 6 digitos)
+#             $v1 = ponteiro para o primeiro caractere depois dos digitos
+# Pilha:      nao usa (procedimento folha)
+# =============================================================================
+read_num:
+    li   $v0, 0                 # v0 = numero sendo montado
+    li   $t2, 0                 # t2 = quantos digitos
+rn_loop:
+    lb   $t0, 0($a0)
+    blt  $t0, '0', rn_fim
+    bgt  $t0, '9', rn_fim
+    addi $t0, $t0, -48          # caractere -> valor
+    mul  $v0, $v0, 10
+    add  $v0, $v0, $t0
+    addi $t2, $t2, 1
+    addi $a0, $a0, 1
+    j    rn_loop
+rn_fim:
+    move $v1, $a0
+    beq  $t2, $zero, rn_invalido
+    bgt  $t2, 6, rn_invalido    # evita estouro, igual ao read_int
+    jr   $ra
+rn_invalido:
+    li   $v0, -1
+    jr   $ra
+
+# =============================================================================
+# skip_line - avanca ate o comeco da proxima linha.
+# Argumentos: $a0 = ponteiro em qualquer posicao da linha
+# Retorno:    $v0 = ponteiro logo apos o '\n' (ou no '\0' final)
+# Pilha:      nao usa (procedimento folha)
+# =============================================================================
+skip_line:
+    move $v0, $a0
+sk_loop:
+    lb   $t0, 0($v0)
+    beq  $t0, $zero, sk_fim     # fim do arquivo: fica parado no '\0'
+    addi $v0, $v0, 1
+    bne  $t0, 10, sk_loop       # ainda nao passou pelo '\n'
+sk_fim:
+    jr   $ra
+
+# =============================================================================
+# str_equal - compara duas strings terminadas em '\0'.
+# Argumentos: $a0 = endereco da 1a string, $a1 = endereco da 2a string
+# Retorno:    $v0 = 1 se forem iguais, 0 se forem diferentes
+# Pilha:      nao usa (procedimento folha)
+# =============================================================================
+str_equal:
+    lb   $t0, 0($a0)
+    lb   $t1, 0($a1)
+    bne  $t0, $t1, se_diferente
+    beq  $t0, $zero, se_igual   # chegaram juntas ao '\0'
+    addi $a0, $a0, 1
+    addi $a1, $a1, 1
+    j    str_equal
+se_igual:
+    li   $v0, 1
+    jr   $ra
+se_diferente:
+    li   $v0, 0
+    jr   $ra

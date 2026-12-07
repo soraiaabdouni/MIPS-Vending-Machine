@@ -1,0 +1,7 @@
+# Bandejao Express - carga do fornecedor
+# formato: nome;preco;quantidade
+Suco Sabor 'Cor';1;10
+Frango Desossado;12;2
+Pudim de Leite Condensado Vencido Ontem;4;3
+Cafe Requentado das 7h;1;6
+Pao de Queijo sem Queijo;2;5

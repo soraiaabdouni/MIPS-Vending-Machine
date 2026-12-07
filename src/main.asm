@@ -3,27 +3,41 @@
 # Arquivo principal: src/main.asm
 #
 # Como funciona:
-#   1. O usuario informa quantos tickets do RU possui (saldo).
-#   2. O menu e montado a partir dos vetores (nome, preco e estoque).
-#   3. A cada compra, o saldo e o estoque diminuem.
-#   4. Ao digitar 0, o programa mostra o troco e encerra.
+#   1. Ao ligar, a maquina tenta ler o arquivo estoque.txt (o "caminhao do
+#      fornecedor"). Cada linha repoe um item que ja existe ou cadastra um
+#      item novo. Sem o arquivo, a maquina usa o estoque padrao.
+#   2. O usuario informa quantos tickets do RU possui (saldo).
+#   3. O menu e montado a partir dos vetores (nome, preco e estoque).
+#   4. A cada compra, o saldo e o estoque diminuem.
+#   5. Ao digitar 0, o programa mostra o troco e encerra.
+#
+# Formato do estoque.txt (uma linha por item, sem espacos em volta do ';'):
+#   nome;preco;quantidade
+#   - nome igual a um item do cardapio -> soma a quantidade e atualiza o preco
+#   - nome novo -> cadastra o item (ate MAX_PRODUTOS itens no total)
+#   - linhas vazias ou comecando com '#' sao ignoradas
 #
 # Registradores:
-#   $a0-$a1 = argumentos enviados aos procedimentos
+#   $a0-$a3 = argumentos enviados aos procedimentos / syscalls
 #   $v0     = codigo da syscall / valor de retorno principal
 #   $v1     = segundo valor de retorno (novo saldo, em handle_choice)
 #   $t0-$t9 = temporarios (podem ser apagados por qualquer chamada)
 #   $s0     = saldo de tickets do usuario (vive durante todo o programa)
 #   $s1     = novo saldo dentro de handle_choice (salvo na pilha)
+#   $s0-$s3 = em load_stock: ponteiro, contadores e descritor (salvos na pilha)
 #   $ra     = endereco de retorno (para onde voltar apos um jal)
 #   $sp     = topo da pilha
 #
-# Procedimentos: read_int, show_menu, handle_choice, deliver
+# Procedimentos: read_int, show_menu, handle_choice, deliver,
+#                load_stock, parse_line, read_num, skip_line,
+#                str_equal, find_product, add_item
 # =============================================================================
 
 # MAX_PRODUTOS = capacidade dos vetores (5 fixos + 5 vindos do arquivo)
+# TAM_NOME     = bytes reservados para cada nome vindo do arquivo
 # TAM_ARQUIVO  = maximo de bytes lidos do estoque.txt
 .eqv MAX_PRODUTOS 10
+.eqv TAM_NOME     40
 .eqv TAM_ARQUIVO  1024
 
 .data
@@ -52,8 +66,8 @@
     # ---------------- Mensagens do arquivo de estoque ----------------
     arquivo_estoque: .asciiz "estoque.txt"
     msg_arq_falta:   .asciiz "\n[Fornecedor] estoque.txt nao encontrado. Usando o estoque padrao.\n"
-    msg_arq_ok:      .asciiz "\n[Fornecedor] Linhas validas no estoque.txt: "
-    msg_arq_ign:     .asciiz "\n[Fornecedor] Linhas ignoradas (formato invalido): "
+    msg_arq_ok:      .asciiz "\n[Fornecedor] Caminhao descarregado! Linhas aplicadas: "
+    msg_arq_ign:     .asciiz "\n[Fornecedor] Linhas ignoradas (formato invalido ou maquina cheia): "
     msg_nova_linha:  .asciiz "\n"
 
     entrega_ini:     .asciiz "\nEntregue: "
@@ -81,6 +95,9 @@
 
     # Nome lido da linha atual do arquivo (parse_line preenche)
     linha_nome:  .space 40
+
+    # Nomes dos itens novos: o item de indice i usa nomes_extra + i * TAM_NOME
+    nomes_extra: .space 400
 
     # ---------------- Vetores do catalogo ----------------
     # Todos os vetores tem MAX_PRODUTOS posicoes e usam o mesmo indice:
@@ -406,7 +423,7 @@ dl_generica:
 #   1. syscall 13 abre o arquivo (se falhar, avisa e mantem o estoque padrao)
 #   2. syscall 14 le ate TAM_ARQUIVO bytes para buf_arquivo
 #   3. syscall 16 fecha o arquivo
-#   4. percorre o texto linha por linha (parse_line)
+#   4. percorre o texto linha por linha (parse_line + add_item)
 # Argumentos: nenhum
 # Retorno:    nenhum (altera os vetores e num_produtos)
 # Pilha:      salva $ra (chama outros procedimentos) e $s0-$s3
@@ -467,7 +484,9 @@ ls_loop:
     beq  $v1, 2, ls_loop        # linha vazia ou comentario
     beq  $v1, $zero, ls_ignora  # formato invalido
 
-    addi $s1, $s1, 1            # aplicadas++ (por enquanto so conta)
+    jal  add_item               # v0 = 1 se coube, 0 se a maquina esta cheia
+    beq  $v0, $zero, ls_ignora
+    addi $s1, $s1, 1            # aplicadas++
     j    ls_loop
 
 ls_ignora:
@@ -646,4 +665,106 @@ se_igual:
     jr   $ra
 se_diferente:
     li   $v0, 0
+    jr   $ra
+
+# =============================================================================
+# find_product - procura um nome no vetor nomes.
+# Argumentos: $a0 = endereco do nome procurado
+# Retorno:    $v0 = indice do produto, ou -1 se nao existir
+# Pilha:      salva $ra (chama str_equal) e $s0-$s2
+#   $s0 = nome procurado, $s1 = i, $s2 = num_produtos
+# =============================================================================
+find_product:
+    addi $sp, $sp, -16
+    sw   $ra, 12($sp)
+    sw   $s0, 8($sp)
+    sw   $s1, 4($sp)
+    sw   $s2, 0($sp)
+
+    move $s0, $a0
+    li   $s1, 0
+    lw   $s2, num_produtos
+fp_loop:
+    bge  $s1, $s2, fp_nao_achou
+    sll  $t0, $s1, 2
+    lw   $a1, nomes($t0)        # a1 = nomes[i]
+    move $a0, $s0
+    jal  str_equal
+    bne  $v0, $zero, fp_achou
+    addi $s1, $s1, 1
+    j    fp_loop
+fp_achou:
+    move $v0, $s1
+    j    fp_return
+fp_nao_achou:
+    li   $v0, -1
+fp_return:
+    lw   $s2, 0($sp)
+    lw   $s1, 4($sp)
+    lw   $s0, 8($sp)
+    lw   $ra, 12($sp)
+    addi $sp, $sp, 16
+    jr   $ra
+
+# =============================================================================
+# add_item - aplica a linha lida (linha_nome, linha_preco, linha_qtd).
+#   Se o item ja existe: estoque += quantidade e o preco e atualizado.
+#   Se nao existe: cadastra no proximo indice livre (ate MAX_PRODUTOS).
+# Argumentos: nenhum (usa linha_nome, linha_preco e linha_qtd)
+# Retorno:    $v0 = 1 se aplicou, 0 se a maquina esta cheia
+# Pilha:      salva $ra (chama find_product)
+# =============================================================================
+add_item:
+    addi $sp, $sp, -4
+    sw   $ra, 0($sp)
+
+    la   $a0, linha_nome
+    jal  find_product           # v0 = indice ou -1
+    lw   $t2, linha_preco
+    lw   $t3, linha_qtd
+    bltz $v0, ai_novo
+
+    # --- reposicao de um item que ja existe ---
+    sll  $t1, $v0, 2
+    lw   $t4, estoque($t1)
+    add  $t4, $t4, $t3          # estoque antigo + quantidade nova
+    sw   $t4, estoque($t1)
+    sw   $t2, preco($t1)
+    li   $v0, 1
+    j    ai_return
+
+ai_novo:
+    lw   $t0, num_produtos      # t0 = indice livre
+    bge  $t0, MAX_PRODUTOS, ai_cheio
+    sll  $t1, $t0, 2            # t1 = indice * 4
+
+    # destino do nome: nomes_extra + indice * TAM_NOME
+    li   $t5, TAM_NOME
+    mul  $t5, $t0, $t5
+    la   $t6, nomes_extra
+    add  $t6, $t6, $t5          # t6 = onde o nome vai morar
+    sw   $t6, nomes($t1)        # nomes[i] aponta para la
+
+    la   $t7, linha_nome        # copia linha_nome -> t6 (incluindo o '\0')
+ai_copia:
+    lb   $t8, 0($t7)
+    sb   $t8, 0($t6)
+    addi $t7, $t7, 1
+    addi $t6, $t6, 1
+    bne  $t8, $zero, ai_copia
+
+    sw   $t2, preco($t1)
+    sw   $t3, estoque($t1)
+    sw   $zero, entregas($t1)   # sem frase propria -> deliver monta uma
+    addi $t0, $t0, 1
+    sw   $t0, num_produtos      # cardapio ganhou um item
+    li   $v0, 1
+    j    ai_return
+
+ai_cheio:
+    li   $v0, 0
+
+ai_return:
+    lw   $ra, 0($sp)
+    addi $sp, $sp, 4
     jr   $ra
